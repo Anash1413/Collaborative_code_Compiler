@@ -8,8 +8,55 @@ const { WebSocketServer } = require('ws')
 // Import the core y-websocket room setup utility
 const { setupWSConnection } = require('y-websocket/bin/utils')
 const PORT = process.env.PORT
-const JUDGE0_BASE_URL =process.env.JUDGE0_URL
+const WANDBOX_API_URL = "https://wandbox.org/api"
+const WANDBOX_COMPILER_LIST_TTL = 5 * 60 * 1000
 const app = express()
+
+const WANDBOX_LANGUAGES = {
+  63: ["javascript", "nodejs"],
+  71: ["python"],
+  54: ["c++", "cpp", "cxx"],
+  62: ["java"],
+}
+
+let cachedWandboxCompilers
+let wandboxCompilerListExpiresAt = 0
+let wandboxCompilerListRequest
+
+const getWandboxCompilers = async () => {
+  if (cachedWandboxCompilers && Date.now() < wandboxCompilerListExpiresAt) {
+    return cachedWandboxCompilers
+  }
+  if (!wandboxCompilerListRequest) {
+    wandboxCompilerListRequest = axios
+      .get(`${WANDBOX_API_URL}/list.json`, { timeout: 10000 })
+      .then(({ data }) => {
+        if (!Array.isArray(data)) {
+          throw new Error("Wandbox returned an invalid compiler list")
+        }
+        cachedWandboxCompilers = data
+        wandboxCompilerListExpiresAt = Date.now() + WANDBOX_COMPILER_LIST_TTL
+        return data
+      })
+      .finally(() => {
+        wandboxCompilerListRequest = null
+      })
+  }
+  return wandboxCompilerListRequest
+}
+
+const getWandboxCompiler = async (langId) => {
+  const supportedLanguages = WANDBOX_LANGUAGES[String(langId)]
+  if (!supportedLanguages) return null
+
+  const compilers = await getWandboxCompilers()
+  return compilers.find((compiler) => {
+    const language = String(compiler.language || "")
+      .toLowerCase()
+      .replace(/[\s._-]/g, "")
+    return supportedLanguages.includes(language) && compiler.name
+  })
+}
 
 app.use(
   cors({
@@ -18,61 +65,43 @@ app.use(
 );
 app.use(express.json());
 
-const encode64 = (str) => Buffer.from(str || "", "utf-8").toString("base64");
-const decode64 = (str) => Buffer.from(str || "", "base64").toString("utf-8");
-
 app.post("/api/runcode", async (req, res, next) => {
   const { code, lang_Id, stdin } = req.body;
-  if (!code || !lang_Id) {
+  if (typeof code !== "string" || !code || !lang_Id) {
     return res.status(400).json({
       error: "code or the language id is missing please retry err_001",
     });
   }
   try {
-    const submitresponse = await axios.post(
-      `${JUDGE0_BASE_URL}/submissions?base64_encoded=true&fields=*`,
-      {
-        source_code: encode64(code),
-        language_id: lang_Id,
-        stdin: encode64(stdin),
-      },
-      { headers: { 'Content-Type': 'application/json' }, },
-    );
-    const { token } = submitresponse.data;
-    let result = null;
-    const delay = 1000;
-    const maxretry = 10;
+    const compiler = await getWandboxCompiler(lang_Id)
+    if (!compiler) {
+      return res.status(400).json({
+        error: "The selected language is not supported by Wandbox.",
+      })
+    }
 
-    for (let i = 0; i < maxretry; i++) {
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      const checkresponse = await axios.get(
-        `${JUDGE0_BASE_URL}/submissions/${token}?base64_encoded=true&fields=*`,
-     
-      );
-      if (checkresponse.data.status.id >= 3) {
-        result = checkresponse.data;
-        break;
-      }
-    }
-    if (!result) {
-      return res
-        .status(408)
-        .json({ error: "Execution timed out while waiting in queue." });
-    }
-  //  console.log(result)
+    const { data: result } = await axios.post(
+      `${WANDBOX_API_URL}/compile.json`,
+      {
+        compiler: compiler.name,
+        code,
+        stdin: typeof stdin === "string" ? stdin : "",
+      },
+      { headers: { "Content-Type": "application/json" }, timeout: 30000 },
+    );
+    const compileOutput =
+      result.compiler_error || result.compiler_output || result.compiler_message || ""
     return res.json({
-      status: result.status.description,
-      statusId: result.status.id,
-      stdout: decode64(result.stdout),
-      stderr: decode64(result.stderr),
-      post_execution_filesystem: decode64(result.stderr),
-      compile_output: decode64(result.compile_output),
-      time: result.time,
-      memory: result.memory,
+      status: result.status || "Unknown",
+      statusId: Number.isFinite(Number(result.status)) ? Number(result.status) : null,
+      stdout: result.program_output || "",
+      stderr: result.program_error || "",
+      compile_stdout: compileOutput,
+      compile_output: compileOutput,
     });
   } catch (error) {
     console.error(
-      "Judge0 error hai malik ",
+      "Wandbox error",
       error.response?.data || error.message,
     );
     return res
