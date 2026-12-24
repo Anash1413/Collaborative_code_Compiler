@@ -8,55 +8,14 @@ const { WebSocketServer } = require('ws')
 // Import the core y-websocket room setup utility
 const { setupWSConnection } = require('y-websocket/bin/utils')
 const PORT = process.env.PORT
-const WANDBOX_API_URL = "https://wandbox.org/api"
-const WANDBOX_COMPILER_LIST_TTL = 5 * 60 * 1000
+const WANDBOX_API_URL = "https://wandbox.org/api/compile.json"
+const WANDBOX_COMPILERS = {
+  63: "nodejs-20.17.0",
+  71: "cpython-3.12.16",
+  54: "gcc-13.2.0",
+  62: "openjdk-jdk-21+35",
+}
 const app = express()
-
-const WANDBOX_LANGUAGES = {
-  63: ["javascript", "nodejs"],
-  71: ["python"],
-  54: ["c++", "cpp", "cxx"],
-  62: ["java"],
-}
-
-let cachedWandboxCompilers
-let wandboxCompilerListExpiresAt = 0
-let wandboxCompilerListRequest
-
-const getWandboxCompilers = async () => {
-  if (cachedWandboxCompilers && Date.now() < wandboxCompilerListExpiresAt) {
-    return cachedWandboxCompilers
-  }
-  if (!wandboxCompilerListRequest) {
-    wandboxCompilerListRequest = axios
-      .get(`${WANDBOX_API_URL}/list.json`, { timeout: 10000 })
-      .then(({ data }) => {
-        if (!Array.isArray(data)) {
-          throw new Error("Wandbox returned an invalid compiler list")
-        }
-        cachedWandboxCompilers = data
-        wandboxCompilerListExpiresAt = Date.now() + WANDBOX_COMPILER_LIST_TTL
-        return data
-      })
-      .finally(() => {
-        wandboxCompilerListRequest = null
-      })
-  }
-  return wandboxCompilerListRequest
-}
-
-const getWandboxCompiler = async (langId) => {
-  const supportedLanguages = WANDBOX_LANGUAGES[String(langId)]
-  if (!supportedLanguages) return null
-
-  const compilers = await getWandboxCompilers()
-  return compilers.find((compiler) => {
-    const language = String(compiler.language || "")
-      .toLowerCase()
-      .replace(/[\s._-]/g, "")
-    return supportedLanguages.includes(language) && compiler.name
-  })
-}
 
 app.use(
   cors({
@@ -72,28 +31,31 @@ app.post("/api/runcode", async (req, res, next) => {
       error: "code or the language id is missing please retry err_001",
     });
   }
+  const compiler = WANDBOX_COMPILERS[lang_Id]
+  if (!compiler) {
+    return res.status(400).json({
+      error: "The selected language is not supported by Wandbox.",
+    })
+  }
   try {
-    const compiler = await getWandboxCompiler(lang_Id)
-    if (!compiler) {
-      return res.status(400).json({
-        error: "The selected language is not supported by Wandbox.",
-      })
-    }
-
     const { data: result } = await axios.post(
-      `${WANDBOX_API_URL}/compile.json`,
+      WANDBOX_API_URL,
       {
-        compiler: compiler.name,
+        compiler,
         code,
         stdin: typeof stdin === "string" ? stdin : "",
       },
-      { headers: { "Content-Type": "application/json" }, timeout: 30000 },
+      { headers: { "Content-Type": "application/json" }, timeout: 60000 },
     );
+    const statusId = Number(result.status);
+    if (!Number.isInteger(statusId)) {
+      throw new Error("Wandbox returned an invalid response.");
+    }
     const compileOutput =
       result.compiler_error || result.compiler_output || result.compiler_message || ""
     return res.json({
-      status: result.status || "Unknown",
-      statusId: Number.isFinite(Number(result.status)) ? Number(result.status) : null,
+      status: statusId === 0 ? "Success" : "Failed",
+      statusId,
       stdout: result.program_output || "",
       stderr: result.program_error || "",
       compile_stdout: compileOutput,
