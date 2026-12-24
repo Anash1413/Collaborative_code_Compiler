@@ -216,7 +216,7 @@ function App() {
                   <>
                     {stdout.compile_stdout && (
                       <div className="text-red-500 bg-red-950/40 border border-red-800/60 p-3 rounded-lg mb-3 shadow-inner">
-                        <strong className="text-red-400 font-bold block mb-1">Compilation Error:</strong>
+                        <strong className="text-red-400 font-bold block mb-1">Compiler / execution error:</strong>
                         {stdout.compile_stdout}
                       </div>
                     )}

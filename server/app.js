@@ -8,12 +8,13 @@ const { WebSocketServer } = require('ws')
 // Import the core y-websocket room setup utility
 const { setupWSConnection } = require('y-websocket/bin/utils')
 const PORT = process.env.PORT
-const WANDBOX_API_URL = "https://wandbox.org/api/compile.json"
-const WANDBOX_COMPILERS = {
-  63: "nodejs-20.17.0",
-  71: "cpython-3.12.16",
-  54: "gcc-13.2.0",
-  62: "openjdk-jdk-21+35",
+const ONECOMPILER_API_URL = "https://api.onecompiler.com/v1/run"
+const ONECOMPILER_API_KEY = process.env.ONECOMPILER_API_KEY
+const ONECOMPILER_LANGUAGES = {
+  63: { language: "javascript", filename: "main.js" },
+  71: { language: "python", filename: "main.py" },
+  54: { language: "cpp", filename: "main.cpp" },
+  62: { language: "java", filename: "Main.java" },
 }
 const app = express()
 
@@ -31,46 +32,66 @@ app.post("/api/runcode", async (req, res, next) => {
       error: "code or the language id is missing please retry err_001",
     });
   }
-  const compiler = WANDBOX_COMPILERS[lang_Id]
-  if (!compiler) {
+  const language = ONECOMPILER_LANGUAGES[lang_Id]
+  if (!language) {
     return res.status(400).json({
-      error: "The selected language is not supported by Wandbox.",
+      error: "The selected language is not supported by OneCompiler.",
+    })
+  }
+  if (!ONECOMPILER_API_KEY) {
+    return res.status(503).json({
+      error: "Compiler service is not configured. Set ONECOMPILER_API_KEY on the server.",
     })
   }
   try {
     const { data: result } = await axios.post(
-      WANDBOX_API_URL,
+      ONECOMPILER_API_URL,
       {
-        compiler,
-        code,
+        language: language.language,
         stdin: typeof stdin === "string" ? stdin : "",
+        files: [{ name: language.filename, content: code }],
       },
-      { headers: { "Content-Type": "application/json" }, timeout: 60000 },
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "X-API-Key": ONECOMPILER_API_KEY,
+        },
+        timeout: 60000,
+      },
     );
-    const statusId = Number(result.status);
-    if (!Number.isInteger(statusId)) {
-      throw new Error("Wandbox returned an invalid response.");
+    if (result.status !== "success") {
+      return res.status(502).json({
+        error: result.error || "OneCompiler rejected the execution request.",
+      })
     }
-    const compileOutput =
-      result.compiler_error || result.compiler_output || result.compiler_message || ""
+    const executionException =
+      typeof result.exception === "string"
+        ? result.exception
+        : result.exception
+          ? JSON.stringify(result.exception)
+          : ""
     return res.json({
-      status: statusId === 0 ? "Success" : "Failed",
-      statusId,
-      stdout: result.program_output || "",
-      stderr: result.program_error || "",
-      compile_stdout: compileOutput,
-      compile_output: compileOutput,
+      status: executionException ? "Failed" : "Success",
+      statusId: executionException ? 1 : 0,
+      stdout: result.stdout || "",
+      stderr: result.stderr || "",
+      compile_stdout: executionException,
+      compile_output: executionException,
+      time: Number.isFinite(result.executionTime)
+        ? result.executionTime / 1000
+        : null,
+      memory: Number.isFinite(result.memoryUsed) ? result.memoryUsed : null,
     });
   } catch (error) {
     console.error(
-      "Wandbox error",
+      "OneCompiler error",
       error.response?.data || error.message,
     );
     return res
-      .status(500)
+      .status(502)
       .json({
-        error: "Failed to compile code",
-        details: error.response?.data || error.message,
+        error: "OneCompiler could not execute the code.",
+        details: error.response?.data?.error || error.message,
       });
   }
 })
